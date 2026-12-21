@@ -1,6 +1,8 @@
 # GitLab CI/CD pipeline for Rustcalidraw:
 # - Windows (.exe & .zip): built natively on GitLab Hosted Windows Runner (1x cost factor)
-# - macOS (.dmg & .app.zip): triggered on Codemagic free M2 runner via REST API (~5s Linux job)
+# - macOS (.dmg & .app.zip): built on Codemagic free M2 runner, then fetched back into
+#   GitLab Job Artifacts, GitLab Package Registry, and GitLab Releases so every download
+#   lives directly inside GitLab (with zero GitLab tokens ever given to Codemagic).
 
 stages:
   - build
@@ -102,10 +104,11 @@ build:windows:
       - dist/Rustcalidraw-windows-x86_64.zip
 
 # ---------------------------------------------------------------------------
-# macOS Build Trigger — Calls Codemagic REST API (~5s Linux job)
+# macOS Build (.dmg + .app.zip) — Triggers Codemagic M2, waits, & pulls
+# artifacts straight back into GitLab Artifacts + Package Registry
 # Requires masked CI/CD variable: CODEMAGIC_API_TOKEN
 # ---------------------------------------------------------------------------
-trigger:macos:
+build:macos:
   stage: build
   tags:
     - saas-linux-small-amd64
@@ -182,23 +185,97 @@ trigger:macos:
       HTTP_CODE="$(printf '%s\n' "${RESP}" | tail -n1)"
       BODY="$(printf '%s\n' "${RESP}" | sed '$d')"
 
-      echo "HTTP ${HTTP_CODE}"
-      echo "${BODY}" | jq . 2>/dev/null || echo "${BODY}"
-
       if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -ge 300 ]; then
-        echo "Codemagic API trigger failed!"
+        echo "Codemagic API trigger failed (HTTP ${HTTP_CODE}):"
+        echo "${BODY}"
         exit 1
       fi
 
       BUILD_ID="$(printf '%s' "${BODY}" | jq -r '.buildId // empty')"
-      if [ -n "${BUILD_ID}" ]; then
-        echo ""
-        echo "Codemagic macOS build started:"
-        echo "https://codemagic.io/app/${CODEMAGIC_APP_ID}/build/${BUILD_ID}"
+      if [ -z "${BUILD_ID}" ]; then
+        echo "No buildId returned from Codemagic:"
+        echo "${BODY}"
+        exit 1
       fi
 
+      echo "Codemagic build started: https://codemagic.io/app/${CODEMAGIC_APP_ID}/build/${BUILD_ID}"
+
+      # Poll Codemagic until finished (max ~35 minutes)
+      STATUS="queued"
+      BUILD_JSON=""
+      for i in $(seq 1 140); do
+        sleep 15
+        BUILD_JSON="$(curl --fail --silent --show-error \
+          -H "x-auth-token: ${CODEMAGIC_API_TOKEN}" \
+          "https://api.codemagic.io/builds/${BUILD_ID}")"
+        STATUS="$(printf '%s' "${BUILD_JSON}" | jq -r '.build.status // .status // "unknown"')"
+        echo "[$(date -u +%H:%M:%S)] Codemagic build ${BUILD_ID} status: ${STATUS}"
+        case "${STATUS}" in
+          finished|failed|canceled|cancelled|timeout|warning)
+            break
+            ;;
+        esac
+      done
+
+      if [ "${STATUS}" != "finished" ]; then
+        echo "ERROR: Codemagic build did not finish cleanly (final status: ${STATUS})."
+        echo "Inspect logs at: https://codemagic.io/app/${CODEMAGIC_APP_ID}/build/${BUILD_ID}"
+        exit 1
+      fi
+
+      mkdir -p dist
+      printf '%s' "${BUILD_JSON}" \
+        | jq -c '(.build.artefacts // .build.artifacts // .artefacts // .artifacts // [])[]' \
+        > /tmp/artifacts.jsonl
+
+      if [ ! -s /tmp/artifacts.jsonl ]; then
+        echo "ERROR: Codemagic build finished but returned no artifacts."
+        exit 1
+      fi
+
+      DOWNLOADED=0
+      while IFS= read -r ITEM; do
+        [ -z "${ITEM}" ] && continue
+        ART_NAME="$(printf '%s' "${ITEM}" | jq -r '.name // empty')"
+        ART_URL="$(printf '%s' "${ITEM}" | jq -r '.url // empty')"
+        [ -z "${ART_NAME}" ] || [ -z "${ART_URL}" ] && continue
+
+        case "${ART_NAME}" in
+          *.dmg|*.app.zip|SHA256SUMS-macos.txt)
+            echo "Downloading ${ART_NAME} from Codemagic..."
+            if ! curl --fail --silent --show-error -L \
+              -H "x-auth-token: ${CODEMAGIC_API_TOKEN}" \
+              "${ART_URL}" -o "dist/${ART_NAME}"; then
+              echo "Direct download failed; requesting short-lived public URL..."
+              EXPIRES="$(( $(date +%s) + 600 ))"
+              PUB_URL="$(curl --fail --silent --show-error \
+                -X POST "${ART_URL}/public-url" \
+                -H "Content-Type: application/json" \
+                -H "x-auth-token: ${CODEMAGIC_API_TOKEN}" \
+                -d "{\"expiresAt\": ${EXPIRES}}" | jq -r '.url')"
+              curl --fail --silent --show-error -L "${PUB_URL}" -o "dist/${ART_NAME}"
+            fi
+            DOWNLOADED=$((DOWNLOADED + 1))
+            ;;
+        esac
+      done < /tmp/artifacts.jsonl
+      rm -f /tmp/artifacts.jsonl
+
+      if [ "${DOWNLOADED}" -eq 0 ]; then
+        echo "ERROR: No .dmg or .app.zip artifacts matched in Codemagic response."
+        exit 1
+      fi
+
+      ls -lh dist/
+  artifacts:
+    name: "rustcalidraw-macos-${CI_COMMIT_SHORT_SHA}"
+    expire_in: 30 days
+    paths:
+      - dist/Rustcalidraw-macos-*.dmg
+      - dist/Rustcalidraw-macos-*.app.zip
+
 # ---------------------------------------------------------------------------
-# Upload built Windows binaries to GitLab Generic Package Registry
+# Upload Windows & macOS binaries to GitLab Generic Package Registry
 # ---------------------------------------------------------------------------
 publish:packages:
   stage: publish
@@ -208,6 +285,10 @@ publish:packages:
   needs:
     - job: build:windows
       artifacts: true
+      optional: true
+    - job: build:macos
+      artifacts: true
+      optional: true
   rules:
     - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api" || $CI_COMMIT_TAG =~ /^v/'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
@@ -218,7 +299,7 @@ publish:packages:
     - apk add --no-cache curl coreutils
     - |
       if [ ! -d dist ] || [ -z "$(ls -A dist 2>/dev/null)" ]; then
-        echo "No build artifacts found in dist/ — run build:windows first."
+        echo "No build artifacts found in dist/ — run build:windows and/or build:macos first."
         exit 1
       fi
 
@@ -226,6 +307,7 @@ publish:packages:
       PKG_VER="${RAW_VER#v}"
       BASE_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rustcalidraw/${PKG_VER}"
 
+      rm -f dist/SHA256SUMS.txt
       (cd dist && sha256sum * > SHA256SUMS.txt)
       cat dist/SHA256SUMS.txt
 
@@ -241,6 +323,11 @@ publish:packages:
 
       echo "PKG_VER=${PKG_VER}" > publish.env
       echo "BASE_URL=${BASE_URL}" >> publish.env
+      if [ "${MACOS_UNIVERSAL:-false}" = "true" ]; then
+        echo "MACOS_ARCH=universal" >> publish.env
+      else
+        echo "MACOS_ARCH=arm64" >> publish.env
+      fi
   artifacts:
     reports:
       dotenv: publish.env
@@ -249,7 +336,7 @@ publish:packages:
     expire_in: 30 days
 
 # ---------------------------------------------------------------------------
-# Formal GitLab Release on version tags (v*)
+# Formal GitLab Release on version tags (v*) — both Windows & macOS links
 # ---------------------------------------------------------------------------
 release:gitlab:
   stage: release
@@ -270,7 +357,13 @@ release:gitlab:
       ## Rustcalidraw Downloads
 
       - **Windows (64-bit):** `Rustcalidraw-windows-x86_64.exe` / `Rustcalidraw-windows-x86_64.zip`
-      - **macOS (`.dmg` & `.app.zip`):** Automatically triggered on Codemagic (`codemagic.yaml`) — see the `trigger:macos` job log for the direct build & download link.
+      - **macOS:** `Rustcalidraw-macos-${MACOS_ARCH}.dmg` (drag `Rustcalidraw.app` to `Applications`) / `Rustcalidraw-macos-${MACOS_ARCH}.app.zip`
+
+      ### macOS First-Launch Note (Unsigned Build)
+      ```bash
+      xattr -cr /Applications/Rustcalidraw.app
+      ```
+      Or right-click **Rustcalidraw.app → Open**.
     assets:
       links:
         - name: "Rustcalidraw-windows-x86_64.exe"
@@ -278,6 +371,12 @@ release:gitlab:
           link_type: "package"
         - name: "Rustcalidraw-windows-x86_64.zip"
           url: "${BASE_URL}/Rustcalidraw-windows-x86_64.zip"
+          link_type: "package"
+        - name: "Rustcalidraw-macos-${MACOS_ARCH}.dmg"
+          url: "${BASE_URL}/Rustcalidraw-macos-${MACOS_ARCH}.dmg"
+          link_type: "package"
+        - name: "Rustcalidraw-macos-${MACOS_ARCH}.app.zip"
+          url: "${BASE_URL}/Rustcalidraw-macos-${MACOS_ARCH}.app.zip"
           link_type: "package"
         - name: "SHA256SUMS.txt"
           url: "${BASE_URL}/SHA256SUMS.txt"
