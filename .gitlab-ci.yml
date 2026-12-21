@@ -1,6 +1,6 @@
-# GitLab CI/CD pipeline for Rustcalidraw Windows builds (.exe & .zip) + Package Registry
-# Note: macOS (.dmg & .app.zip) is built via `codemagic.yaml` because GitLab Free
-# only includes hosted Linux and Windows runners (hosted macOS requires Premium/Ultimate).
+# GitLab CI/CD pipeline for Rustcalidraw:
+# - Windows (.exe & .zip): built natively on GitLab Hosted Windows Runner (1x cost factor)
+# - macOS (.dmg & .app.zip): triggered on Codemagic free M2 runner via REST API (~5s Linux job)
 
 stages:
   - build
@@ -9,15 +9,22 @@ stages:
 
 variables:
   CARGO_TERM_COLOR: "always"
+  CODEMAGIC_APP_ID: "6b29697aa3752047a1bfbc9c"
   RELEASE_VERSION:
     value: ""
-    description: "Optional version label for Package Registry (e.g. 0.1.0). Defaults to git tag or short SHA."
+    description: "Optional version label (e.g. 0.1.0). Defaults to git tag or short SHA."
+  MACOS_UNIVERSAL:
+    value: "false"
+    options:
+      - "false"
+      - "true"
+    description: "false = fast Apple Silicon (arm64) on Codemagic; true = Universal (Apple Silicon + Intel)."
   RUN_TESTS:
     value: "true"
     options:
       - "true"
       - "false"
-    description: "Run cargo test before building the release executable."
+    description: "Run cargo test before building release binaries."
 
 workflow:
   rules:
@@ -95,7 +102,103 @@ build:windows:
       - dist/Rustcalidraw-windows-x86_64.zip
 
 # ---------------------------------------------------------------------------
-# Upload built binaries to GitLab Generic Package Registry (permanent downloads)
+# macOS Build Trigger — Calls Codemagic REST API (~5s Linux job)
+# Requires masked CI/CD variable: CODEMAGIC_API_TOKEN
+# ---------------------------------------------------------------------------
+trigger:macos:
+  stage: build
+  tags:
+    - saas-linux-small-amd64
+  image: alpine:3.20
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api" || $CI_COMMIT_TAG =~ /^v/'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: true
+  script:
+    - set -euo pipefail
+    - apk add --no-cache curl jq
+    - |
+      if [ -z "${CODEMAGIC_API_TOKEN:-}" ]; then
+        echo "ERROR: CODEMAGIC_API_TOKEN CI/CD variable is not set."
+        echo "Add it under Settings -> CI/CD -> Variables (Masked)."
+        exit 1
+      fi
+
+      if [ "${MACOS_UNIVERSAL:-false}" = "true" ]; then
+        WORKFLOW_ID="macos-universal"
+      else
+        WORKFLOW_ID="macos-arm64"
+      fi
+
+      RAW_VER="${RELEASE_VERSION:-${CI_COMMIT_TAG:-0.1.0}}"
+      VER="${RAW_VER#v}"
+
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        PAYLOAD="$(jq -n \
+          --arg appId "${CODEMAGIC_APP_ID}" \
+          --arg workflowId "${WORKFLOW_ID}" \
+          --arg tag "${CI_COMMIT_TAG}" \
+          --arg ver "${VER}" \
+          --arg runTests "${RUN_TESTS:-true}" \
+          '{
+            appId: $appId,
+            workflowId: $workflowId,
+            tag: $tag,
+            environment: {
+              variables: {
+                RELEASE_VERSION: $ver,
+                RUN_TESTS: $runTests
+              }
+            }
+          }')"
+      else
+        PAYLOAD="$(jq -n \
+          --arg appId "${CODEMAGIC_APP_ID}" \
+          --arg workflowId "${WORKFLOW_ID}" \
+          --arg branch "${CI_COMMIT_BRANCH}" \
+          --arg ver "${VER}" \
+          --arg runTests "${RUN_TESTS:-true}" \
+          '{
+            appId: $appId,
+            workflowId: $workflowId,
+            branch: $branch,
+            environment: {
+              variables: {
+                RELEASE_VERSION: $ver,
+                RUN_TESTS: $runTests
+              }
+            }
+          }')"
+      fi
+
+      echo "Triggering Codemagic workflow '${WORKFLOW_ID}' for ref '${CI_COMMIT_REF_NAME}'..."
+      RESP="$(curl --silent --show-error --write-out "\n%{http_code}" \
+        -X POST "https://api.codemagic.io/builds" \
+        -H "Content-Type: application/json" \
+        -H "x-auth-token: ${CODEMAGIC_API_TOKEN}" \
+        -d "${PAYLOAD}")"
+
+      HTTP_CODE="$(printf '%s\n' "${RESP}" | tail -n1)"
+      BODY="$(printf '%s\n' "${RESP}" | sed '$d')"
+
+      echo "HTTP ${HTTP_CODE}"
+      echo "${BODY}" | jq . 2>/dev/null || echo "${BODY}"
+
+      if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -ge 300 ]; then
+        echo "Codemagic API trigger failed!"
+        exit 1
+      fi
+
+      BUILD_ID="$(printf '%s' "${BODY}" | jq -r '.buildId // empty')"
+      if [ -n "${BUILD_ID}" ]; then
+        echo ""
+        echo "Codemagic macOS build started:"
+        echo "https://codemagic.io/app/${CODEMAGIC_APP_ID}/build/${BUILD_ID}"
+      fi
+
+# ---------------------------------------------------------------------------
+# Upload built Windows binaries to GitLab Generic Package Registry
 # ---------------------------------------------------------------------------
 publish:packages:
   stage: publish
@@ -164,10 +267,10 @@ release:gitlab:
     tag_name: "$CI_COMMIT_TAG"
     name: "Rustcalidraw $CI_COMMIT_TAG"
     description: |
-      ## Rustcalidraw Windows Downloads
+      ## Rustcalidraw Downloads
 
       - **Windows (64-bit):** `Rustcalidraw-windows-x86_64.exe` / `Rustcalidraw-windows-x86_64.zip`
-      - **macOS (`.dmg` & `.app.zip`):** Built via Codemagic (`codemagic.yaml`)
+      - **macOS (`.dmg` & `.app.zip`):** Automatically triggered on Codemagic (`codemagic.yaml`) — see the `trigger:macos` job log for the direct build & download link.
     assets:
       links:
         - name: "Rustcalidraw-windows-x86_64.exe"
