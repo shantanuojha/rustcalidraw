@@ -1,0 +1,25 @@
+[package]
+name = "rustcalidraw"
+version = "0.1.0"
+edition = "2024"
+description = "An Excalidraw-inspired infinite canvas whiteboard & diagramming desktop app in Rust"
+license-file = "LICENSE"
+publish = false
+
+[dependencies]
+eframe = { version = "0.33", default-features = true }
+egui = "0.33"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+rfd = "0.15"
+tiny-skia = "0.11"
+ab_glyph = "0.2"
+directories = "5"
+base64 = "0.22"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

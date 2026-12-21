@@ -1,0 +1,33 @@
+Proprietary License
+
+Copyright (c) 2026 Shantanu Ojha. All rights reserved.
+
+This software and its associated source code, documentation, and assets
+(collectively, the "Software") are the proprietary and confidential property
+of Shantanu Ojha (the "Copyright Holder").
+
+Unless explicitly authorized in writing by the Copyright Holder, you may NOT:
+  1. Copy, reproduce, modify, adapt, translate, or create derivative works
+     from the Software, in whole or in part;
+  2. Distribute, publish, sublicense, lease, rent, lend, sell, or otherwise
+     transfer the Software or any portion thereof to any third party;
+  3. Use the Software, in whole or in part, for any commercial or production
+     purpose.
+
+Public availability of the repository on GitHub or any other hosting platform
+is strictly for viewing and evaluation purposes only and does NOT grant any
+open-source, implied, or express license to use, copy, modify, or distribute
+the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Third-Party Notices:
+- Third-party Rust crates listed in Cargo.toml / Cargo.lock remain subject to
+  their respective licenses.
+- The bundled font `assets/fonts/PatrickHand-Regular.ttf` is licensed under
+  the SIL Open Font License 1.1 by its respective authors.
