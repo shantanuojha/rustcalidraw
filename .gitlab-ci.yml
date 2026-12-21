@@ -1,3 +1,7 @@
+# GitLab CI/CD pipeline for Rustcalidraw Windows builds (.exe & .zip) + Package Registry
+# Note: macOS (.dmg & .app.zip) is built via `codemagic.yaml` because GitLab Free
+# only includes hosted Linux and Windows runners (hosted macOS requires Premium/Ultimate).
+
 stages:
   - build
   - publish
@@ -8,18 +12,12 @@ variables:
   RELEASE_VERSION:
     value: ""
     description: "Optional version label for Package Registry (e.g. 0.1.0). Defaults to git tag or short SHA."
-  MACOS_UNIVERSAL:
-    value: "false"
-    options:
-      - "false"
-      - "true"
-    description: "false = fast Apple Silicon (M1/M2/M3/M4) build to save macOS 6x compute minutes; true = Universal (Apple Silicon + Intel)."
   RUN_TESTS:
     value: "true"
     options:
       - "true"
       - "false"
-    description: "Run cargo test before building release binaries."
+    description: "Run cargo test before building the release executable."
 
 workflow:
   rules:
@@ -97,140 +95,6 @@ build:windows:
       - dist/Rustcalidraw-windows-x86_64.zip
 
 # ---------------------------------------------------------------------------
-# macOS Build (.app.zip + .dmg) — GitLab Hosted macOS M1 Runner (6x cost factor)
-# ---------------------------------------------------------------------------
-build:macos:
-  stage: build
-  tags:
-    - saas-macos-medium-m1
-  image: macos-15-xcode-16
-  variables:
-    CARGO_HOME: "${CI_PROJECT_DIR}/.cargo"
-    RUSTUP_HOME: "${CI_PROJECT_DIR}/.rustup"
-  cache:
-    key:
-      files:
-        - Cargo.lock
-      prefix: "rust-macos-arm64"
-    paths:
-      - .cargo/registry/index/
-      - .cargo/registry/cache/
-      - .cargo/git/db/
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api" || $CI_COMMIT_TAG =~ /^v/'
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-      when: manual
-      allow_failure: true
-  script:
-    - set -euo pipefail
-    - mkdir -p "${CARGO_HOME}" "${RUSTUP_HOME}"
-    - export PATH="${CARGO_HOME}/bin:${HOME}/.cargo/bin:${PATH}"
-    - |
-      if ! command -v rustup >/dev/null 2>&1; then
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-          | sh -s -- -y --default-toolchain stable --profile minimal
-      else
-        rustup toolchain install stable --profile minimal
-        rustup default stable
-      fi
-    - rustup target add aarch64-apple-darwin
-    - |
-      if [ "${MACOS_UNIVERSAL}" = "true" ]; then
-        rustup target add x86_64-apple-darwin
-      fi
-    - rustc --version
-    - cargo --version
-    - |
-      if [ "${RUN_TESTS}" = "true" ]; then
-        cargo test --locked
-      fi
-    - cargo build --release --locked --target aarch64-apple-darwin
-    - |
-      APP_NAME="Rustcalidraw"
-      APP_BUNDLE="dist/${APP_NAME}.app"
-      RAW_VER="${RELEASE_VERSION:-${CI_COMMIT_TAG:-0.1.0}}"
-      SHORT_VERSION="${RAW_VER#v}"
-
-      mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
-
-      if [ "${MACOS_UNIVERSAL}" = "true" ]; then
-        cargo build --release --locked --target x86_64-apple-darwin
-        lipo -create \
-          target/aarch64-apple-darwin/release/rustcalidraw \
-          target/x86_64-apple-darwin/release/rustcalidraw \
-          -output "${APP_BUNDLE}/Contents/MacOS/rustcalidraw"
-        ARCH_LABEL="universal"
-      else
-        cp target/aarch64-apple-darwin/release/rustcalidraw "${APP_BUNDLE}/Contents/MacOS/rustcalidraw"
-        ARCH_LABEL="arm64"
-      fi
-      chmod +x "${APP_BUNDLE}/Contents/MacOS/rustcalidraw"
-
-      cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
-      <?xml version="1.0" encoding="UTF-8"?>
-      <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-      <plist version="1.0">
-      <dict>
-        <key>CFBundleDevelopmentRegion</key>
-        <string>en</string>
-        <key>CFBundleExecutable</key>
-        <string>rustcalidraw</string>
-        <key>CFBundleIdentifier</key>
-        <string>com.shantanuojha.rustcalidraw</string>
-        <key>CFBundleInfoDictionaryVersion</key>
-        <string>6.0</string>
-        <key>CFBundleName</key>
-        <string>Rustcalidraw</string>
-        <key>CFBundleDisplayName</key>
-        <string>Rustcalidraw</string>
-        <key>CFBundlePackageType</key>
-        <string>APPL</string>
-        <key>CFBundleShortVersionString</key>
-        <string>${SHORT_VERSION}</string>
-        <key>CFBundleVersion</key>
-        <string>${SHORT_VERSION}</string>
-        <key>LSMinimumSystemVersion</key>
-        <string>12.0</string>
-        <key>NSHighResolutionCapable</key>
-        <true/>
-        <key>NSPrincipalClass</key>
-        <string>NSApplication</string>
-        <key>NSHumanReadableCopyright</key>
-        <string>Copyright © 2026 Shantanu Ojha. All rights reserved.</string>
-      </dict>
-      </plist>
-      EOF
-
-      # Ad-hoc sign so Apple Silicon macOS allows executing the bundle
-      codesign --force --deep --sign - "${APP_BUNDLE}"
-
-      # Package .app.zip preserving macOS bundle metadata
-      ditto -c -k --sequesterRsrc --keepParent \
-        "${APP_BUNDLE}" \
-        "dist/Rustcalidraw-macos-${ARCH_LABEL}.app.zip"
-
-      # Package .dmg with /Applications drag-to-install link
-      DMG_STAGE="dist/dmg-stage"
-      mkdir -p "${DMG_STAGE}"
-      cp -R "${APP_BUNDLE}" "${DMG_STAGE}/"
-      ln -s /Applications "${DMG_STAGE}/Applications"
-
-      hdiutil create \
-        -volname "${APP_NAME}" \
-        -srcfolder "${DMG_STAGE}" \
-        -ov -format UDZO \
-        "dist/Rustcalidraw-macos-${ARCH_LABEL}.dmg"
-
-      rm -rf "${DMG_STAGE}" "${APP_BUNDLE}"
-      ls -lh dist/
-  artifacts:
-    name: "rustcalidraw-macos-${CI_COMMIT_SHORT_SHA}"
-    expire_in: 30 days
-    paths:
-      - dist/Rustcalidraw-macos-*.dmg
-      - dist/Rustcalidraw-macos-*.app.zip
-
-# ---------------------------------------------------------------------------
 # Upload built binaries to GitLab Generic Package Registry (permanent downloads)
 # ---------------------------------------------------------------------------
 publish:packages:
@@ -241,10 +105,6 @@ publish:packages:
   needs:
     - job: build:windows
       artifacts: true
-      optional: true
-    - job: build:macos
-      artifacts: true
-      optional: true
   rules:
     - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api" || $CI_COMMIT_TAG =~ /^v/'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
@@ -255,7 +115,7 @@ publish:packages:
     - apk add --no-cache curl coreutils
     - |
       if [ ! -d dist ] || [ -z "$(ls -A dist 2>/dev/null)" ]; then
-        echo "No build artifacts found in dist/ — run build:windows and/or build:macos first."
+        echo "No build artifacts found in dist/ — run build:windows first."
         exit 1
       fi
 
@@ -278,11 +138,6 @@ publish:packages:
 
       echo "PKG_VER=${PKG_VER}" > publish.env
       echo "BASE_URL=${BASE_URL}" >> publish.env
-      if [ "${MACOS_UNIVERSAL}" = "true" ]; then
-        echo "MACOS_ARCH=universal" >> publish.env
-      else
-        echo "MACOS_ARCH=arm64" >> publish.env
-      fi
   artifacts:
     reports:
       dotenv: publish.env
@@ -309,16 +164,10 @@ release:gitlab:
     tag_name: "$CI_COMMIT_TAG"
     name: "Rustcalidraw $CI_COMMIT_TAG"
     description: |
-      ## Rustcalidraw Downloads
+      ## Rustcalidraw Windows Downloads
 
       - **Windows (64-bit):** `Rustcalidraw-windows-x86_64.exe` / `Rustcalidraw-windows-x86_64.zip`
-      - **macOS:** `Rustcalidraw-macos-${MACOS_ARCH}.dmg` (drag `Rustcalidraw.app` to `Applications`) / `Rustcalidraw-macos-${MACOS_ARCH}.app.zip`
-
-      ### macOS First-Launch Note (Unsigned Build)
-      ```bash
-      xattr -cr /Applications/Rustcalidraw.app
-      ```
-      Or right-click **Rustcalidraw.app → Open**.
+      - **macOS (`.dmg` & `.app.zip`):** Built via Codemagic (`codemagic.yaml`)
     assets:
       links:
         - name: "Rustcalidraw-windows-x86_64.exe"
@@ -326,12 +175,6 @@ release:gitlab:
           link_type: "package"
         - name: "Rustcalidraw-windows-x86_64.zip"
           url: "${BASE_URL}/Rustcalidraw-windows-x86_64.zip"
-          link_type: "package"
-        - name: "Rustcalidraw-macos-${MACOS_ARCH}.dmg"
-          url: "${BASE_URL}/Rustcalidraw-macos-${MACOS_ARCH}.dmg"
-          link_type: "package"
-        - name: "Rustcalidraw-macos-${MACOS_ARCH}.app.zip"
-          url: "${BASE_URL}/Rustcalidraw-macos-${MACOS_ARCH}.app.zip"
           link_type: "package"
         - name: "SHA256SUMS.txt"
           url: "${BASE_URL}/SHA256SUMS.txt"
